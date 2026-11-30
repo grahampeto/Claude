@@ -182,6 +182,8 @@ Streams only run while the Cameras screen is open.
 5. **Add it in the hub.** Go to ⚙️ **Settings → Cameras**, choose **LSC / Tuya camera**, enter a name and the Device ID, and tap **Add camera**.
 
 Notes:
+- **If it doesn't play,** go to ⚙️ Settings → Cameras and tap **Test** next to the garage camera. It checks each step: Tuya sign-in, the stream link, whether the stream is online and its video format, and whether the browser can fetch it directly or the worker relays it. Send that report if you need help.
+- Phones and iPads play the stream natively. Desktop browsers use the bundled [hls.js](https://github.com/video-dev/hls.js) player (Apache-2.0). If Tuya's server blocks direct access, the video is relayed through your worker; the relay only serves the hosts Tuya hands out.
 - Tuya's free developer plan has to be **renewed every few months** from the Tuya console. If the stream stops with a Tuya error, check that first.
 - If the camera records in H.265, some older iPads can't play it, and the tile will say so.
 

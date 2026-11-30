@@ -318,10 +318,85 @@ async function tuyaAccessToken(env) {
   return tuyaToken.token;
 }
 
-async function tuyaStream(env, deviceId) {
+async function tuyaAllocate(env, deviceId) {
   const r = await tuyaRequest(env, 'POST', '/v1.0/devices/' + encodeURIComponent(deviceId) + '/stream/actions/allocate', { type: 'hls' });
-  return json({ url: r.url });
+  if (!r || !r.url) throw new Error('Tuya gave no stream link');
+  return r.url;
 }
+
+// Relay for Tuya's HLS video, for browsers that can't fetch it directly
+// (no CORS from Tuya's servers, or an http:// link on an https page). Each
+// relayed URL carries a signature for its host, so the relay only serves
+// hosts that Tuya actually handed out – it isn't an open proxy.
+async function hlsSig(env, host) { return (await hmacHex(env.HUB_TOKEN, 'tuya-hls:' + host)).slice(0, 32); }
+async function relayUrl(env, origin, target) {
+  return origin + '/tuya/hls?u=' + encodeURIComponent(target) + '&s=' + (await hlsSig(env, new URL(target).host));
+}
+
+async function tuyaStream(env, deviceId, origin) {
+  const url = await tuyaAllocate(env, deviceId);
+  return json({ url, relay: await relayUrl(env, origin, url) });
+}
+
+async function rewritePlaylist(env, origin, text, base) {
+  const out = [];
+  for (const line of text.split(/\r?\n/)) {
+    const t = line.trim();
+    if (t && !t.startsWith('#')) { out.push(await relayUrl(env, origin, new URL(t, base).toString())); continue; }
+    const m = /URI="([^"]+)"/.exec(line);
+    if (m) { out.push(line.replace(m[0], 'URI="' + (await relayUrl(env, origin, new URL(m[1], base).toString())) + '"')); continue; }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+async function tuyaHls(env, url) {
+  const target = url.searchParams.get('u') || '';
+  let t;
+  try { t = new URL(target); } catch (e) { return new Response('bad url', { status: 400, headers: CORS }); }
+  if (!/^https?:$/.test(t.protocol) || url.searchParams.get('s') !== (await hlsSig(env, t.host))) {
+    return new Response('forbidden', { status: 403, headers: CORS });
+  }
+  const res = await fetch(t.toString(), { headers: { 'User-Agent': 'HouseHub/2.0' } });
+  const type = res.headers.get('Content-Type') || '';
+  if (/mpegurl/i.test(type) || /\.m3u8($|\?)/i.test(t.pathname)) {
+    const body = await rewritePlaylist(env, url.origin, await res.text(), t.toString());
+    return new Response(body, { status: res.status, headers: { ...CORS, 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' } });
+  }
+  return new Response(res.body, { status: res.status, headers: { ...CORS, 'Content-Type': type || 'video/mp2t', 'Cache-Control': 'no-store' } });
+}
+
+// Settings → Cameras → Test: report each step, so a failure is easy to read.
+async function tuyaCheck(env, deviceId) {
+  const report = { steps: [] };
+  let url;
+  try {
+    await tuyaAccessToken(env);
+    report.steps.push('✓ Signed in to Tuya');
+  } catch (e) { report.steps.push('✗ Tuya sign-in: ' + e.message); return json(report); }
+  try {
+    url = await tuyaAllocate(env, deviceId);
+    const u = new URL(url);
+    report.steps.push('✓ Got a stream link (' + u.protocol.replace(':', '') + '://' + u.host + ')');
+  } catch (e) { report.steps.push('✗ Stream link: ' + e.message); return json(report); }
+  try {
+    const res = await fetch(url, { headers: { 'User-Agent': 'HouseHub/2.0' } });
+    const text = await res.text();
+    report.cors = res.headers.get('Access-Control-Allow-Origin') || '';
+    if (!res.ok || text.indexOf('#EXTM3U') < 0) {
+      report.steps.push('✗ Stream playlist: HTTP ' + res.status + (text ? ' – ' + text.slice(0, 120) : ''));
+      return json(report);
+    }
+    const codecs = (/CODECS="([^"]+)"/.exec(text) || [])[1] || '';
+    report.codecs = codecs;
+    report.steps.push('✓ Stream is online' + (codecs ? ' (' + codecs + ')' : ''));
+    if (/hvc1|hev1/i.test(codecs)) report.steps.push('⚠ The camera sends H.265 video – some older iPads and browsers can\u2019t play it');
+    report.steps.push(report.cors ? '✓ Tuya allows browsers to fetch it directly' : 'ℹ Tuya doesn\u2019t allow direct browser access – the hub relays it through the worker');
+  } catch (e) { report.steps.push('✗ Stream playlist: ' + e.message); }
+  return json(report);
+}
+
+// ---------------------------------------------------------------- router (Tuya relay is checked by its signature)
 
 // ---------------------------------------------------------------- Ring
 // Unofficial API (as used by ring-client-api / Home Assistant). The refresh
@@ -550,6 +625,9 @@ export default {
     if (p === '/' && url.searchParams.get('url')) return icsProxy(url.searchParams.get('url'));
     if (!/^\/(google|tuya|ring)\//.test(p) && p !== '/afval') return new Response('House Hub worker is running.', { headers: CORS });
     if (!env.HUB_TOKEN) return json({ error: 'HUB_TOKEN is not set on the worker' }, 501);
+    if (p === '/tuya/hls' && request.method === 'GET') {
+      try { return await tuyaHls(env, url); } catch (e) { return new Response('relay error: ' + e.message, { status: 502, headers: CORS }); }
+    }
     if (!authorized(request, url, env)) return json({ error: 'wrong access token' }, 401);
 
     try {
@@ -564,7 +642,9 @@ export default {
       if (p.startsWith('/tuya/')) {
         if (!env.TUYA_CLIENT_ID || !env.TUYA_CLIENT_SECRET) return json({ error: 'Tuya is not set up on the worker' }, 501);
         const m = /^\/tuya\/stream\/([^/]+)$/.exec(p);
-        if (m && request.method === 'GET') return await tuyaStream(env, decodeURIComponent(m[1]));
+        if (m && request.method === 'GET') return await tuyaStream(env, decodeURIComponent(m[1]), url.origin);
+        const c = /^\/tuya\/check\/([^/]+)$/.exec(p);
+        if (c && request.method === 'GET') return await tuyaCheck(env, decodeURIComponent(c[1]));
       }
       if (p === '/afval' && request.method === 'GET') return await afval(env, url);
       if (p.startsWith('/ring/')) {

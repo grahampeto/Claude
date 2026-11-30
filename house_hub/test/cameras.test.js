@@ -162,3 +162,44 @@ test('Ring dings: latest doorbell press per device', async function () {
     ]);
   } finally { global.fetch = real; }
 });
+
+test('Tuya relay: rewrites playlists, serves segments, refuses unsigned hosts; check reports steps', async function () {
+  var worker = (await import('../house-hub.worker.js?relay')).default;
+  var env = { HUB_TOKEN: 'tok', TUYA_CLIENT_ID: 'cid', TUYA_CLIENT_SECRET: 'secret' };
+  var real = global.fetch;
+  global.fetch = async function (u) {
+    u = String(u);
+    if (u.indexOf('/v1.0/token') > 0) return Response.json({ success: true, result: { access_token: 'tt', expire_time: 7200 } });
+    if (u.indexOf('/stream/actions/allocate') > 0) return Response.json({ success: true, result: { url: 'http://hls.tuyaeu.com/live/abc/index.m3u8?sign=x' } });
+    if (u === 'http://hls.tuyaeu.com/live/abc/index.m3u8?sign=x') {
+      return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS="avc1.4d401f,mp4a.40.2"\nlow.m3u8?sign=x\n', { headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
+    }
+    if (u === 'http://hls.tuyaeu.com/live/abc/seg1.ts') return new Response('TSDATA', { headers: { 'Content-Type': 'video/mp2t' } });
+    throw new Error('unexpected ' + u);
+  };
+  try {
+    var s = await (await worker.fetch(new Request('https://w.dev/tuya/stream/bf1', { headers: { Authorization: 'Bearer tok' } }), env)).json();
+    assert.ok(s.relay.indexOf('https://w.dev/tuya/hls?u=') === 0, s.relay);
+    // Relay the master playlist (no bearer token: players can't send one)
+    var pl = await worker.fetch(new Request(s.relay), env);
+    var text = await pl.text();
+    assert.strictEqual(pl.status, 200);
+    assert.strictEqual(pl.headers.get('access-control-allow-origin'), '*');
+    var line = text.split('\n')[2];
+    assert.ok(line.indexOf('https://w.dev/tuya/hls?u=' + encodeURIComponent('http://hls.tuyaeu.com/live/abc/low.m3u8?sign=x')) === 0, line);
+    // A segment on the same (signed) host is served
+    var seg = s.relay.replace(encodeURIComponent('http://hls.tuyaeu.com/live/abc/index.m3u8?sign=x'), encodeURIComponent('http://hls.tuyaeu.com/live/abc/seg1.ts'));
+    assert.strictEqual(await (await worker.fetch(new Request(seg), env)).text(), 'TSDATA');
+    // Another host with the same signature is refused
+    var evil = s.relay.replace(encodeURIComponent('http://hls.tuyaeu.com'), encodeURIComponent('http://evil.example.com'));
+    assert.strictEqual((await worker.fetch(new Request(evil), env)).status, 403);
+    // Test report
+    var rep = await (await worker.fetch(new Request('https://w.dev/tuya/check/bf1', { headers: { Authorization: 'Bearer tok' } }), env)).json();
+    assert.deepStrictEqual(rep.steps, [
+      '✓ Signed in to Tuya',
+      '✓ Got a stream link (http://hls.tuyaeu.com)',
+      '✓ Stream is online (avc1.4d401f,mp4a.40.2)',
+      'ℹ Tuya doesn’t allow direct browser access – the hub relays it through the worker'
+    ]);
+  } finally { global.fetch = real; }
+});

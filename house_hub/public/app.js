@@ -1316,6 +1316,50 @@
     }
   };
 
+  // Plays Tuya's HLS stream: natively where the browser can (iPad, iPhone,
+  // Android), otherwise with hls.js (desktop Chrome/Edge/Firefox). Falls back
+  // to the worker relay if the direct link is blocked.
+  var TuyaPlayer = {
+    hlsLoading: null,
+    loadHls: function (cb) {
+      if (window.Hls) return cb();
+      if (this.hlsLoading) { this.hlsLoading.push(cb); return; }
+      var waiting = this.hlsLoading = [cb], sc = document.createElement('script');
+      sc.src = 'hls.light.min.js';
+      sc.onload = sc.onerror = function () { TuyaPlayer.hlsLoading = null; waiting.forEach(function (f) { f(); }); };
+      document.head.appendChild(sc);
+    },
+    play: function (video, res, fail) {
+      var https = location.protocol === 'https:';
+      var native = video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl');
+      function go(p) { try { var pr = video.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (e) { /* old Safari */ } }
+      if (native) {
+        var usedRelay = !(/^https:/i.test(res.url) || !https);
+        video.onerror = function () {
+          if (!usedRelay && res.relay) { usedRelay = true; video.src = res.relay; go(); return; }
+          fail('The garage stream stopped or this device can\u2019t play it – tap Reload');
+        };
+        video.src = usedRelay ? res.relay : res.url;
+        return go();
+      }
+      this.loadHls(function () {
+        if (!window.Hls || !window.Hls.isSupported()) return fail('This browser can\u2019t play live camera video');
+        var hls = new window.Hls({ lowLatencyMode: true, maxBufferLength: 10 });
+        video._hls = hls;
+        hls.on(window.Hls.Events.ERROR, function (ev, data) {
+          if (!data.fatal) return;
+          var why = data.details || data.type || 'error';
+          if (/codec|bufferAdd|manifestIncompatible/i.test(why)) fail('This browser can\u2019t play the camera\u2019s video format – try the iPad or a phone');
+          else fail('The garage stream failed (' + why + ') – tap Reload');
+          hls.destroy(); video._hls = null;
+        });
+        hls.loadSource(res.relay || res.url);
+        hls.attachMedia(video);
+        hls.on(window.Hls.Events.MANIFEST_PARSED, go);
+      });
+    }
+  };
+
   // Streams only run while this screen is open (saves Wi-Fi and Ring battery).
   Apps.cameras = {
     title: 'Cameras',
@@ -1374,10 +1418,8 @@
       var vids = root.querySelectorAll('video[data-tuya]');
       for (var v = 0; v < vids.length; v++) (function (video) {
         Store.googleCall('GET', '/tuya/stream/' + encodeURIComponent(video.getAttribute('data-tuya')), null, function (err, res) {
-          if (err || !res || !res.url) return showError(video, 'Couldn\u2019t start the stream: ' + (err ? err.message : 'no link') + ' – tap Reload');
-          video.onerror = function () { showError(video, 'Stream stopped or this device can\u2019t play it – tap Reload'); };
-          video.src = res.url;
-          try { var pr = video.play(); if (pr && pr.catch) pr.catch(function () { /* shown by onerror, or autoplay needs a tap */ }); } catch (e) { /* old Safari */ }
+          if (err || !res || !res.url) return showError(video, 'Couldn\u2019t start the stream: ' + (err ? err.message : 'no link') + ' – try Settings → Cameras → Test');
+          TuyaPlayer.play(video, res, function (msg) { showError(video, msg); });
         });
       })(vids[v]);
       var imgs = root.querySelectorAll('img.cam-media');
@@ -1420,7 +1462,10 @@
       var media = document.querySelectorAll('.cam-media');
       for (var i = 0; i < media.length; i++) {
         if (media[i].tagName === 'IMG') { media[i].onerror = null; media[i].src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw='; }
-        else if (media[i].tagName === 'VIDEO') { media[i].pause(); media[i].removeAttribute('src'); media[i].load(); }
+        else if (media[i].tagName === 'VIDEO') {
+          if (media[i]._hls) { media[i]._hls.destroy(); media[i]._hls = null; }
+          media[i].pause(); media[i].removeAttribute('src'); media[i].load();
+        }
         else media[i].src = 'about:blank';
       }
       var full = document.querySelector('.cam-full');
@@ -1629,6 +1674,7 @@
       $('set-cams').innerHTML = s.cameras.length ? '<div class="list">' + s.cameras.map(function (c, i) {
         var detail = c.type === 'go2rtc' ? c.server + ' → ' + c.stream : c.type === 'tuya' || c.type === 'ring' ? 'device ' + c.deviceId : c.url;
         return '<div class="row flex center"><div class="text grow">' + esc(c.name) + '<div class="meta">' + esc(c.type) + ' · ' + esc(detail) + '</div></div>' +
+          (c.type === 'tuya' ? '<button class="btn small" data-action="tuya-test" data-id="' + esc(c.deviceId) + '" style="margin-right:8px">Test</button>' : '') +
           '<button class="del" data-action="set-delcam" data-i="' + i + '">✕</button></div>';
       }).join('') + '</div>' : '';
     },
@@ -1786,6 +1832,18 @@
         Store.data.settings.cameras.push({ name: el.getAttribute('data-name'), type: 'ring', deviceId: el.getAttribute('data-id') });
         Store.save('settings');
         Apps.settings.ringDevices();
+      },
+      'tuya-test': function (el) {
+        var id = el.getAttribute('data-id');
+        Modal.info('Garage camera test', '<div id="tuya-report" class="tuya-report">Checking with Tuya…</div>');
+        Store.googleCall('GET', '/tuya/check/' + encodeURIComponent(id), null, function (err, res) {
+          var box = $('tuya-report');
+          if (!box) return;
+          if (err) { box.innerHTML = '<div class="overdue">✗ ' + esc(err.message) + '</div>'; return; }
+          box.innerHTML = (res.steps || []).map(function (st) { return '<div class="tr-step' + (/^✗/.test(st) ? ' overdue' : '') + '">' + esc(st) + '</div>'; }).join('') +
+            '<div class="tr-step muted small" style="margin-top:10px">This device plays it ' +
+            (document.createElement('video').canPlayType('application/vnd.apple.mpegurl') ? 'natively.' : 'with the bundled hls.js player.') + '</div>';
+        });
       },
       'set-delcam': function (el) { Store.data.settings.cameras.splice(+el.getAttribute('data-i'), 1); Store.save('settings'); }
     }
