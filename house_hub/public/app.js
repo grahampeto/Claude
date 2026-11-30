@@ -1211,6 +1211,7 @@
         if (sess.onLive) sess.onLive();
         if (sess.silent) { self.label(video, '● Live · muted', true); return; }
         self.label(video, sess.mic ? '● Live · talking' : '● Live', true);
+        setTimeout(function () { saveDoorFrame(video); }, 2000);
         if (sess.mic && !sess.speakerOn) {
           sess.speakerOn = true;
           video.muted = false;
@@ -1381,6 +1382,7 @@
       var done = false;
       hls.on(Hls.Events.ERROR, function (ev, data) {
         if (!data.fatal || done) return;
+        if (data.details && /manifestLoad|levelLoad|fragLoad/i.test(data.details) && res.relay && src !== res.relay) return; // handled by the relay fallback
         done = true;
         var why = data.details || data.type || 'error';
         hls.destroy(); video._hls = null;
@@ -1388,7 +1390,19 @@
         else fail('The garage stream failed (' + why + ') – tap Reload');
       });
       hls.on(Hls.Events.MANIFEST_PARSED, function () { self.go(video); });
-      hls.loadSource(res.relay || res.url);
+      // Direct from Tuya when possible (saves worker requests); the relay only
+      // if that's blocked (no CORS, or an http:// link on this https page).
+      var direct = res.url && (/^https:/i.test(res.url) || location.protocol !== 'https:');
+      var src = direct ? res.url : (res.relay || res.url);
+      hls.on(Hls.Events.ERROR, function (ev, data) {
+        if (data.fatal && src !== res.relay && res.relay && /manifestLoad|levelLoad|fragLoad/i.test(data.details || '')) {
+          src = res.relay; done = true;          // stop the generic handler for this one
+          hls.destroy(); video._hls = null;
+          var retry = { url: res.relay, relay: res.relay };
+          self.playHlsJs(video, retry, fail);
+        }
+      });
+      hls.loadSource(src);
       hls.attachMedia(video);
     }
   };
@@ -1964,6 +1978,7 @@
 
   // ---- Live cameras pop-up (doorbell + garage side by side) --------------
   function cameraLive() {
+    HomeCam.stop();
     var cams = cameras();
     var ring = cams.filter(function (c) { return c.type === 'ring'; })[0];
     var garage = cams.filter(function (c) { return c.type !== 'ring'; })[0];
@@ -2134,19 +2149,87 @@
 
   // ---- Doorbell thumbnail on the home screen ---------------------------------
   // Ring's stored snapshot (doesn't wake the doorbell); refreshed every 5 min.
+  // A still from the doorbell's live view, kept as the home-screen picture
+  // when Ring has no snapshot.
+  function saveDoorFrame(video) {
+    try {
+      if (!video.videoWidth) return;
+      var c = document.createElement('canvas'), w = 480;
+      c.width = w; c.height = Math.round(w * video.videoHeight / video.videoWidth);
+      c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+      lsSet('househub.doorFrame', { img: c.toDataURL('image/jpeg', 0.7), at: Date.now() });
+      showDoorFrame();
+    } catch (e) { /* ignore */ }
+  }
+  var doorSnapOk = false;
+  function showDoorFrame() {
+    if (doorSnapOk) return;
+    var f = lsGet('househub.doorFrame', null);
+    if (!f) return;
+    $('home-snap').src = f.img; $('home-snap').style.display = ''; $('home-snap-empty').style.display = 'none';
+    $('home-snap-age').textContent = 'Last seen ' + (dayKey(new Date(f.at)) === dayKey() ? fmtTime(new Date(f.at)) : fmtDayShort(dayKey(new Date(f.at))));
+  }
   function refreshHomeSnap() {
     var ring = cameras().filter(function (c) { return c.type === 'ring'; })[0];
     var img = $('home-snap'), empty = $('home-snap-empty');
-    if (!ring || !Store.workerOn() || document.hidden) {
-      if (!ring) { img.style.display = 'none'; empty.style.display = ''; }
-      return;
-    }
+    if (!ring) { img.style.display = 'none'; empty.style.display = ''; $('home-snap-age').textContent = ''; return; }
+    showDoorFrame();
+    if (!Store.workerOn() || document.hidden) return;
     var next = new Image();
-    next.onload = function () { img.src = next.src; img.style.display = ''; empty.style.display = 'none'; };
+    next.onload = function () {
+      if (next.naturalWidth < 50) return;                // not a real picture
+      doorSnapOk = true;
+      img.src = next.src; img.style.display = ''; empty.style.display = 'none';
+      $('home-snap-age').textContent = 'Snapshot ' + fmtTime(new Date());
+    };
+    next.onerror = function () { doorSnapOk = false; showDoorFrame(); };
     next.src = ring.url + '&_=' + Date.now();
   }
   setTimeout(refreshHomeSnap, 1500);
   setInterval(refreshHomeSnap, 5 * 60000);
+  Store.onChange(function () { if (!refreshHomeSnap.done && cameras().length) { refreshHomeSnap.done = true; refreshHomeSnap(); } });
+
+  // Garage: a live, muted mini-stream on the home screen (mains-powered
+  // camera). Runs only while the home screen is actually visible.
+  var HomeCam = {
+    running: false, retryAt: 0,
+    wanted: function () {
+      return !current && !document.hidden && !$('modal-root').innerHTML && !DoorCall.active && $('dimmer').className === 'hidden' &&
+        Store.workerOn() && !!this.cam();
+    },
+    cam: function () { return cameras().filter(function (c) { return c.type === 'tuya'; })[0]; },
+    sync: function () {
+      var want = this.wanted(), cam = this.cam();
+      $('home-garage-name').textContent = cam ? cam.name : 'Garage (not set up)';
+      if (want && !this.running && Date.now() > this.retryAt) this.start(cam);
+      else if (!want && this.running) this.stop();
+    },
+    start: function (cam) {
+      var self = this, v = $('home-garage');
+      this.running = true;
+      $('home-garage-age').textContent = 'Connecting…';
+      Store.googleCall('GET', '/tuya/stream/' + encodeURIComponent(cam.deviceId), null, function (err, res) {
+        if (!self.running) return;
+        if (err || !res || !res.url) return self.failed();
+        v.onplaying = function () { $('home-garage-empty').style.display = 'none'; v.style.display = 'block'; $('home-garage-age').textContent = '● Live'; };
+        v.onended = function () { self.failed(); };
+        TuyaPlayer.play(v, res, function () { self.failed(); });
+      });
+    },
+    failed: function () { this.stop(); this.retryAt = Date.now() + 60000; $('home-garage-age').textContent = 'Reconnecting…'; },
+    stop: function () {
+      var v = $('home-garage');
+      this.running = false;
+      clearTimeout(v._watch);
+      if (v._hls) { v._hls.destroy(); v._hls = null; }
+      v.onplaying = v.onended = v.onerror = null;
+      try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) { /* ignore */ }
+      v.style.display = 'none'; $('home-garage-empty').style.display = '';
+      if ($('home-garage-age').textContent === '● Live') $('home-garage-age').textContent = '';
+    }
+  };
+  setInterval(function () { HomeCam.sync(); }, 3000);
+  document.addEventListener('visibilitychange', function () { HomeCam.sync(); }, false);
 
   // ---- Home screen ----------------------------------------------------------
 
@@ -2219,6 +2302,7 @@
   // ------------------------------------------------------------------ navigation
   var current = null;
   function openApp(name, opts) {
+    if (typeof HomeCam !== 'undefined' && HomeCam.running) HomeCam.stop();
     var app = Apps[name];
     if (!app) return;
     if (current && Apps[current].leave) Apps[current].leave();

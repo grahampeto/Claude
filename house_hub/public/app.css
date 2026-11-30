@@ -665,3 +665,7 @@ a.btn { text-decoration: none; color: #fff; display: inline-block; }
 .gcal-pick .swatch.named.on { box-shadow: 0 0 0 3px #10141c, 0 0 0 6px #fff; }
 .tuya-report { font-size: 17px; line-height: 1.6; }
 .tr-step { padding: 2px 0; }
+.home-live { position: absolute; top: 0; left: 0; width: 100%; height: 100%; -o-object-fit: cover; object-fit: cover; background: #000; display: none; }
+.ct-age { position: absolute; top: 8px; left: 8px; font-size: 12px; background: rgba(0,0,0,.6); padding: 2px 7px; border-radius: 7px; z-index: 2; }
+.ct-age:empty { display: none; }
+.cam-thumb .ct-name { z-index: 2; }

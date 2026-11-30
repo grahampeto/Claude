@@ -18,7 +18,7 @@ and big buttons along the bottom for the sub-apps:
 - **Header:** clock and date, the live weather in the middle (tap it for a 14-day forecast), and ⚙️ for Settings.
 - **Agenda:** today's calendar on top (finished events dimmed, plus doorbell-ring and low-battery alerts) and tomorrow's below, with bin days highlighted ("Put it out tonight" from noon). Tap the panel to open the calendar.
 - **To-dos:** a colour-coded column each for **Jess** and **Graham** (to-dos marked for the home screen). Tick to finish, tap to edit, *+ Add to-do*. Tap a name for the full list, including Together, list-only and done items.
-- **Cameras:** the doorbell's latest snapshot (refreshed every 5 minutes, no live stream) and the garage camera. Tap the panel for live view of both side by side.
+- **Cameras:** the garage camera as a live, muted mini-stream (it pauses whenever the home screen isn't showing or the screen is dimmed), and the doorbell's latest Ring snapshot. If Ring has no snapshot, it shows the last frame from live view ("Last seen 18:20"). The doorbell isn't streamed on the home screen, to save its battery. Tap the panel for live view of both side by side.
 - **Groceries:** the shopping list. Swipe to scroll, tick to remove, add items at the bottom, and tap *Groceries ›* for the full screen with meals.
 
 There's no dock: Calendar, Groceries, Cameras and Settings are all reached from the panels and ⚙️.
