@@ -366,6 +366,55 @@ async function tuyaHls(env, url) {
   return new Response(res.body, { status: res.status, headers: { ...CORS, 'Content-Type': type || 'video/mp2t', 'Cache-Control': 'no-store' } });
 }
 
+// Read the codecs from the first bytes of a stream segment: MPEG-TS (find
+// the PMT and its stream types) or fMP4 (look for the sample entry names).
+const TS_TYPES = { 0x1b: 'H.264', 0x24: 'H.265', 0x0f: 'AAC', 0x11: 'AAC', 0x03: 'MP3', 0x04: 'MP3', 0x06: 'private data', 0x90: 'G.711 (private)', 0x91: 'G.711 (private)' };
+function sniffCodecs(buf) {
+  const b = new Uint8Array(buf);
+  const found = new Set();
+  if (b[0] === 0x47) {
+    let pmtPid = -1;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let o = 0; o + 188 <= b.length; o += 188) {
+        if (b[o] !== 0x47) break;
+        const pid = ((b[o + 1] & 0x1f) << 8) | b[o + 2];
+        if (!(b[o + 1] & 0x40)) continue;            // need a section start
+        let q = o + 4;
+        const afc = (b[o + 3] >> 4) & 3;
+        if (afc === 2) continue;
+        if (afc === 3) q += 1 + b[q];
+        q += 1 + b[q];                              // pointer field
+        if (pass === 0 && pid === 0 && b[q] === 0x00) {
+          const len = ((b[q + 1] & 0x0f) << 8) | b[q + 2];
+          for (let e = q + 8; e + 4 <= q + 3 + len - 4; e += 4) {
+            const prog = (b[e] << 8) | b[e + 1];
+            if (prog !== 0) { pmtPid = ((b[e + 2] & 0x1f) << 8) | b[e + 3]; break; }
+          }
+        }
+        if (pass === 1 && pid === pmtPid && b[q] === 0x02) {
+          const len = ((b[q + 1] & 0x0f) << 8) | b[q + 2];
+          const end = q + 3 + len - 4;
+          let e = q + 12 + (((b[q + 10] & 0x0f) << 8) | b[q + 11]);
+          while (e + 5 <= end) {
+            found.add(TS_TYPES[b[e]] || 'type 0x' + b[e].toString(16));
+            e += 5 + (((b[e + 3] & 0x0f) << 8) | b[e + 4]);
+          }
+          return { container: 'MPEG-TS', codecs: [...found] };
+        }
+      }
+    }
+    return { container: 'MPEG-TS', codecs: [] };
+  }
+  const ascii = new TextDecoder('latin1').decode(b.slice(0, 65536));
+  if (/ftyp|moof|moov/.test(ascii)) {
+    if (/avc1|avc3/.test(ascii)) found.add('H.264');
+    if (/hvc1|hev1/.test(ascii)) found.add('H.265');
+    if (/mp4a/.test(ascii)) found.add('AAC');
+    return { container: 'fMP4', codecs: [...found] };
+  }
+  return { container: 'unknown (' + Array.from(b.slice(0, 4)).map((x) => x.toString(16)).join(' ') + ')', codecs: [] };
+}
+
 // Settings → Cameras → Test: report each step, so a failure is easy to read.
 async function tuyaCheck(env, deviceId) {
   const report = { steps: [] };
@@ -390,8 +439,28 @@ async function tuyaCheck(env, deviceId) {
     const codecs = (/CODECS="([^"]+)"/.exec(text) || [])[1] || '';
     report.codecs = codecs;
     report.steps.push('✓ Stream is online' + (codecs ? ' (' + codecs + ')' : ''));
-    if (/hvc1|hev1/i.test(codecs)) report.steps.push('⚠ The camera sends H.265 video – some older iPads and browsers can\u2019t play it');
     report.steps.push(report.cors ? '✓ Tuya allows browsers to fetch it directly' : 'ℹ Tuya doesn\u2019t allow direct browser access – the hub relays it through the worker');
+    // Follow to a media playlist if this is a master playlist, then sniff the
+    // first segment (or the fMP4 init segment) for the real codecs.
+    let media = text, mediaUrl = url;
+    const firstUri = (t) => (t.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l[0] !== '#')[0]) || '';
+    if (/#EXT-X-STREAM-INF/.test(text)) {
+      mediaUrl = new URL(firstUri(text), url).toString();
+      media = await (await fetch(mediaUrl, { headers: { 'User-Agent': 'HouseHub/2.0' } })).text();
+    }
+    const init = (/#EXT-X-MAP:URI="([^"]+)"/.exec(media) || [])[1];
+    const seg = init || firstUri(media);
+    if (seg) {
+      const sres = await fetch(new URL(seg, mediaUrl).toString(), { headers: { 'User-Agent': 'HouseHub/2.0' } });
+      const buf = await sres.arrayBuffer();
+      const sn = sniffCodecs(buf.slice(0, 262144));
+      report.container = sn.container;
+      report.segCodecs = sn.codecs;
+      report.steps.push((sres.ok ? '✓' : '✗') + ' Video segment: HTTP ' + sres.status + ' · ' + sn.container + (sn.codecs.length ? ' · ' + sn.codecs.join(' + ') : ''));
+      if (sn.codecs.indexOf('H.265') >= 0) {
+        report.steps.push('⚠ The camera sends H.265 video. Safari (iPad/iPhone) can usually play it; most desktop browsers and some Android phones can\u2019t. Setting the camera to H.264 in Smart Life (if offered) fixes that.');
+      }
+    } else report.steps.push('✗ The playlist has no video segments yet');
   } catch (e) { report.steps.push('✗ Stream playlist: ' + e.message); }
   return json(report);
 }

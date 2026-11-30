@@ -1329,34 +1329,67 @@
       sc.onload = sc.onerror = function () { TuyaPlayer.hlsLoading = null; waiting.forEach(function (f) { f(); }); };
       document.head.appendChild(sc);
     },
-    play: function (video, res, fail) {
-      var https = location.protocol === 'https:';
-      var native = video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl');
-      function go(p) { try { var pr = video.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (e) { /* old Safari */ } }
-      if (native) {
-        var usedRelay = !(/^https:/i.test(res.url) || !https);
-        video.onerror = function () {
-          if (!usedRelay && res.relay) { usedRelay = true; video.src = res.relay; go(); return; }
-          fail('The garage stream stopped or this device can\u2019t play it – tap Reload');
-        };
-        video.src = usedRelay ? res.relay : res.url;
-        return go();
+    // Safari (iPad/iPhone/Mac) has the best built-in player – use it there.
+    // Everywhere else try hls.js first (it reports clear errors), and the
+    // browser's own player as a last resort.
+    play: function (video, res, failRaw) {
+      var self = this, failed = false;
+      function fail(msg) { if (failed) return; failed = true; clearTimeout(video._watch); failRaw(msg); }
+      // Watchdog: sound but no picture means the video codec isn't supported
+      // (typically H.265 on a desktop browser); nothing at all means it never started.
+      clearTimeout(video._watch);
+      video._watch = setTimeout(function check() {
+        if (failed || !video.parentNode) return;
+        if (video.videoWidth > 0) return;               // picture showing – all good
+        if (video.currentTime > 0.5) return fail('This browser can\u2019t show the camera\u2019s video (likely H.265) – it plays on the iPad; run Settings → Cameras → Test for details');
+        video._watch = setTimeout(function () {
+          if (!failed && video.parentNode && !video.videoWidth) fail('The garage stream didn\u2019t start – tap Reload, or run Settings → Cameras → Test');
+        }, 15000);
+      }, 8000);
+      var nativeOk = !!(video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl'));
+      var safari = nativeOk && /Apple/.test(navigator.vendor || '');
+      if (safari || !(window.MediaSource || window.ManagedMediaSource)) {
+        if (nativeOk) return this.playNative(video, res, fail);
+        return fail('This browser can\u2019t play live camera video');
       }
       this.loadHls(function () {
-        if (!window.Hls || !window.Hls.isSupported()) return fail('This browser can\u2019t play live camera video');
-        var hls = new window.Hls({ lowLatencyMode: true, maxBufferLength: 10 });
-        video._hls = hls;
-        hls.on(window.Hls.Events.ERROR, function (ev, data) {
-          if (!data.fatal) return;
-          var why = data.details || data.type || 'error';
-          if (/codec|bufferAdd|manifestIncompatible/i.test(why)) fail('This browser can\u2019t play the camera\u2019s video format – try the iPad or a phone');
-          else fail('The garage stream failed (' + why + ') – tap Reload');
-          hls.destroy(); video._hls = null;
+        if (!window.Hls || !window.Hls.isSupported()) {
+          return nativeOk ? self.playNative(video, res, fail) : fail('This browser can\u2019t play live camera video');
+        }
+        self.playHlsJs(video, res, function (why) {
+          // hls.js gave up: try the browser's own player before reporting.
+          if (nativeOk) self.playNative(video, res, function () { fail(why); });
+          else fail(why);
         });
-        hls.loadSource(res.relay || res.url);
-        hls.attachMedia(video);
-        hls.on(window.Hls.Events.MANIFEST_PARSED, go);
       });
+    },
+    go: function (video) { try { var pr = video.play(); if (pr && pr.catch) pr.catch(function () {}); } catch (e) { /* old Safari */ } },
+    playNative: function (video, res, fail) {
+      var self = this, https = location.protocol === 'https:';
+      var usedRelay = !(/^https:/i.test(res.url) || !https);
+      video.onerror = function () {
+        if (!usedRelay && res.relay) { usedRelay = true; video.src = res.relay; self.go(video); return; }
+        fail('The garage stream stopped or this device can\u2019t play it – tap Reload, or run Settings → Cameras → Test');
+      };
+      video.src = usedRelay ? res.relay : res.url;
+      self.go(video);
+    },
+    playHlsJs: function (video, res, fail) {
+      var self = this, Hls = window.Hls;
+      var hls = new Hls({ lowLatencyMode: true, maxBufferLength: 10, manifestLoadingMaxRetry: 2 });
+      video._hls = hls;
+      var done = false;
+      hls.on(Hls.Events.ERROR, function (ev, data) {
+        if (!data.fatal || done) return;
+        done = true;
+        var why = data.details || data.type || 'error';
+        hls.destroy(); video._hls = null;
+        if (/codec|bufferAdd|Incompatible|bufferAppend/i.test(why)) fail('This browser can\u2019t play the camera\u2019s video format (' + why + ') – it may be H.265; try the iPad or run Settings → Cameras → Test');
+        else fail('The garage stream failed (' + why + ') – tap Reload');
+      });
+      hls.on(Hls.Events.MANIFEST_PARSED, function () { self.go(video); });
+      hls.loadSource(res.relay || res.url);
+      hls.attachMedia(video);
     }
   };
 
@@ -1463,6 +1496,7 @@
       for (var i = 0; i < media.length; i++) {
         if (media[i].tagName === 'IMG') { media[i].onerror = null; media[i].src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw='; }
         else if (media[i].tagName === 'VIDEO') {
+          clearTimeout(media[i]._watch);
           if (media[i]._hls) { media[i]._hls.destroy(); media[i]._hls = null; }
           media[i].pause(); media[i].removeAttribute('src'); media[i].load();
         }

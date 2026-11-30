@@ -175,6 +175,8 @@ test('Tuya relay: rewrites playlists, serves segments, refuses unsigned hosts; c
       return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS="avc1.4d401f,mp4a.40.2"\nlow.m3u8?sign=x\n', { headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
     }
     if (u === 'http://hls.tuyaeu.com/live/abc/seg1.ts') return new Response('TSDATA', { headers: { 'Content-Type': 'video/mp2t' } });
+    if (u === 'http://hls.tuyaeu.com/live/abc/low.m3u8?sign=x') return new Response('#EXTM3U\n#EXTINF:2,\nchunk0.ts\n', { headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } });
+    if (u === 'http://hls.tuyaeu.com/live/abc/chunk0.ts') return new Response(require('fs').readFileSync(__dirname + '/fixtures/' + (global.__codec || 'h264') + '.ts'));
     throw new Error('unexpected ' + u);
   };
   try {
@@ -199,7 +201,12 @@ test('Tuya relay: rewrites playlists, serves segments, refuses unsigned hosts; c
       '✓ Signed in to Tuya',
       '✓ Got a stream link (http://hls.tuyaeu.com)',
       '✓ Stream is online (avc1.4d401f,mp4a.40.2)',
-      'ℹ Tuya doesn’t allow direct browser access – the hub relays it through the worker'
+      'ℹ Tuya doesn’t allow direct browser access – the hub relays it through the worker',
+      '✓ Video segment: HTTP 200 · MPEG-TS · H.264 + AAC'
     ]);
+    global.__codec = 'h265';
+    var rep2 = await (await worker.fetch(new Request('https://w.dev/tuya/check/bf1', { headers: { Authorization: 'Bearer tok' } }), env)).json();
+    assert.strictEqual(rep2.steps[4], '✓ Video segment: HTTP 200 · MPEG-TS · H.265 + AAC');
+    assert.ok(/H\.265 video/.test(rep2.steps[5]));
   } finally { global.fetch = real; }
 });
